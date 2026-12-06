@@ -951,9 +951,11 @@ EVADE.SlideParticles = {
 -- slot, so the blend weights/speeds still follow Evade's formulas exactly.
 -- Evade has NO Fall / Air-strafe-Left / Air-strafe-Right tracks: the single Jumping/Jump track covers the
 -- whole airtime, so those files are intentionally not mapped (Evade-exact).
--- Files live in the repo's Animations/ folder (R6 / Evade "Classic" clips) and are auto-downloaded,
--- see CONFIG.AssetDownload.
-local AnimationMap = {
+-- One table per rig (Evade "Classic" = R6, and R15).  Files live in the repo's Animations/ folder and are
+-- auto-downloaded, see CONFIG.AssetDownload.  The trailing number of each file is Evade's animation id
+-- (EVADE.AnimationIds), which Sync uses to show the clip to other script users.
+local AnimationMap = {}
+AnimationMap.Classic = {
 	["Idle/Idle"] = "idlefixed_11544336826.rbxm",
 	["Moving/MoveForward"] = "clsic_wlkfwrd_17418691532.rbxm",
 	["Moving/MoveBackward"] = "clsc_walkbackward_17418712872.rbxm",
@@ -975,6 +977,30 @@ local AnimationMap = {
 	["Transitions/Moving/End"] = "walktransition_18582642963.rbxm",
 	-- Evade slot not supplied by you -> set to a file name to enable, or false to silence the warning.
 	["Transitions/Sliding/End"] = false,
+	["Transitions/Moving_RootStraight/End"] = false,
+}
+AnimationMap.R15 = {
+	["Idle/Idle"] = "r15_newidle_129795924166036.rbxm",
+	["Moving/MoveForward"] = "ikwalkalt_12447623469.rbxm",
+	["Moving/MoveBackward"] = "ikwalkbackwards_alt_12448032204.rbxm",
+	["Moving/MoveLeft"] = "ik_walkleft_alt_12448098021.rbxm",
+	["Moving/MoveRight"] = "ik_walkright_alt_12448138419.rbxm",
+	["Moving/SprintForward"] = "RunForward_Dine_15106195597.rbxm",
+	["Moving/SprintForwardLeft"] = "RunTopLeft_Dine_15106196403.rbxm",
+	["Moving/SprintForwardRight"] = "RunTopRight_Dine_15106197139.rbxm",
+	["Crouching/Idle"] = "crouchidlenew_95125111935172.rbxm",
+	["Crouching/MoveForward"] = "r15_crouchforward_12309801846.rbxm",
+	["Crouching/MoveBackward"] = "r15crouchbackward_12309803554.rbxm",
+	["Crouching/MoveLeft"] = "r15_crouch_right_12309943175.rbxm", -- Evade's MoveLeft id, despite the file name
+	["Crouching/MoveRight"] = "crouch_right_actual_12309987585.rbxm",
+	["Jumping/Jump"] = "jump_fixed_15248598868.rbxm",
+	["Sliding/Slide"] = "r15_slide_12311697817.rbxm",
+	-- Evade's R15 wallrun clips (128947555199648 / 138041445823479) aren't supplied yet: the run clip stands in.
+	["WallrunningLeft/SprintForward"] = "RunForward_Dine_15106195597.rbxm",
+	["WallrunningRight/SprintForward"] = "RunForward_Dine_15106195597.rbxm",
+	["Transitions/Jumping/End"] = "JumpTransition_DineVariant_15091442697.rbxm",
+	["Transitions/Moving/End"] = "r15_returntoidle_79119378308668.rbxm",
+	["Transitions/Sliding/End"] = "r15_slide_end_12311699754.rbxm",
 	["Transitions/Moving_RootStraight/End"] = false,
 }
 
@@ -1285,11 +1311,18 @@ function Assets.List(path)
 	return {}
 end
 function Assets.EnsureFolders()
-	for _, sub in { "", "Animations", "UI", "Sounds", "Logs" } do
+	for _, sub in { "", "Animations", "UI", "Sounds", "Logs", "Cache" } do
 		local p = sub == "" and CONFIG.Root or Assets.Path(sub)
 		if not Assets.IsFolder(p) then
 			local ok = safeCall(Cap.makefolder, p)
 			Log.debug("Assets", ("makefolder %s -> %s"):format(p, ok and "ok" or "unavailable"))
+		end
+	end
+	-- Cache/ holds fresh copies made when getcustomasset refuses a path (see Assets.CustomAsset); clear it
+	local del = delfile -- executor global; nil when missing
+	if type(del) == "function" then
+		for _, f in Assets.List(Assets.Path("Cache")) do
+			pcall(del, f)
 		end
 	end
 end
@@ -1323,8 +1356,10 @@ function Assets.DownloadAnimations()
 	end
 	local seen, fetched, failed = {}, 0, 0
 	local files = {}
-	for _, fileName in AnimationMap do
-		table.insert(files, fileName)
+	for _, map in AnimationMap do
+		for _, fileName in map do
+			table.insert(files, fileName)
+		end
 	end
 	for _, e in CONFIG.Emotes.List do
 		table.insert(files, e.File)
@@ -1363,6 +1398,25 @@ function Assets.CustomAsset(path)
 	local ok, id = safeCall(Cap.getcustomasset, path)
 	if ok and type(id) == "string" and id ~= "" then
 		return id
+	end
+	-- "Failed to publish asset file": getcustomasset copies the file into Roblox's content folder under two
+	-- 64-character hashes plus this path, so a long file name runs past Windows' 260-character path limit
+	-- (seen with names of 28+ characters).  Retry from a short copy: Cache/<animation id or n>.<ext>.
+	do
+		local data = Assets.ReadFile(path)
+		if data then
+			Assets.ShortCount = (Assets.ShortCount or 0) + 1
+			local ext = string.match(path, "(%.%w+)$") or ""
+			local short = string.match(path, "_(%d+)%.%w+$") or ("a" .. Assets.ShortCount)
+			local copy = Assets.Path("Cache", short .. ext)
+			if Assets.WriteFile(copy, data) then
+				local ok2, id2 = safeCall(Cap.getcustomasset, copy)
+				if ok2 and type(id2) == "string" and id2 ~= "" then
+					Log.debug("Assets", ("%s loaded from short copy %s (%s)"):format(path, copy, tostring(id)))
+					return id2
+				end
+			end
+		end
 	end
 	Assets.Report[path] = "getcustomasset failed: " .. tostring(id)
 	return nil
@@ -2762,12 +2816,20 @@ function CameraFX:OnWheel(z)
 	end
 end
 
--- Evade Visibility.Types.Classic (MEASURED): limb names left visible per type.
-local FP_VISIBILITY = {
+-- Evade Visibility.Types (MEASURED): part names left visible per type, per rig.
+local FP_VISIBILITY = {}
+FP_VISIBILITY.Classic = {
 	All = { "Left Arm", "Right Arm", "Left Leg", "Right Leg", "Head", "Torso", "HumanoidRootPart" },
 	NoArms = { "Left Leg", "Right Leg", "Torso" },
 	LeftArm = { "Left Leg", "Right Leg", "Torso", "Left Arm" },
 	BothArms = { "Left Leg", "Right Leg", "Torso", "Left Arm", "Right Arm" },
+	None = {},
+}
+FP_VISIBILITY.R15 = {
+	All = { "LeftUpperArm", "LeftLowerArm", "LeftHand", "RightUpperArm", "RightLowerArm", "RightHand", "UpperTorso", "LowerTorso", "Head", "LeftUpperLeg", "LeftLowerLeg", "LeftFoot", "RightUpperLeg", "RightLowerLeg", "RightFoot", "HumanoidRootPart", "Tool" },
+	NoArms = { "LeftUpperLeg", "LeftLowerLeg", "LeftFoot", "RightUpperLeg", "RightLowerLeg", "RightFoot", "UpperTorso", "LowerTorso" },
+	LeftArm = { "LeftUpperLeg", "LeftLowerLeg", "LeftFoot", "RightUpperLeg", "RightLowerLeg", "RightFoot", "UpperTorso", "LowerTorso", "LeftUpperArm", "LeftLowerArm", "LeftHand" },
+	BothArms = { "LeftUpperLeg", "LeftLowerLeg", "LeftFoot", "RightUpperLeg", "RightLowerLeg", "RightFoot", "UpperTorso", "LowerTorso", "LeftUpperArm", "LeftLowerArm", "LeftHand", "RightUpperArm", "RightLowerArm", "RightHand" },
 	None = {},
 }
 
@@ -2777,7 +2839,8 @@ local FP_VISIBILITY = {
 function CameraFX:ApplyFirstPersonVisibility()
 	local hideForFOV = workspace.CurrentCamera.FieldOfView > 90 and not CONFIG.Camera.HighFOVBody
 	local typeName = hideForFOV and "None" or CONFIG.Camera.FirstPersonVisibility
-	local visible = FP_VISIBILITY[typeName] or FP_VISIBILITY.NoArms
+	local byRig = FP_VISIBILITY[self.Ctx.Humanoid.RigType == Enum.HumanoidRigType.R15 and "R15" or "Classic"]
+	local visible = byRig[typeName] or byRig.NoArms
 	local char = self.Ctx.Character
 	for _, d in char:GetDescendants() do
 		local part = d:IsA("BasePart") and d or (d:IsA("Decal") and d.Parent) or nil
@@ -3832,6 +3895,9 @@ end
 
 -- MEASURED KeyActivated/CanActivate: 1.5 s cooldown; picking a slot while emoting does nothing.
 function Emote:Activate(index)
+	if self.Ctx.Animator.RigType ~= "Classic" then
+		return false -- the emote clips are R6 (AnimationClassic) only
+	end
 	if not CONFIG.Emotes.Enabled or self:IsPlaying() or os.clock() - self.LastActivated <= CONFIG.Emotes.Cooldown then
 		return false
 	end
@@ -3897,13 +3963,15 @@ function Sync.Init(appMaid)
 	if not cfg.Enabled then
 		return
 	end
-	local idMap = {}
-	for slot, fileName in AnimationMap do
-		local id = fileName and Sync.IdFromFile(fileName)
-		if id then
-			local ok, _, source, ks = pcall(Assets.ResolveAnimation, slot, fileName)
-			if ok and ks and source == "KeyframePlayer" then
-				idMap[id] = ks
+	local idMap, idRig = {}, {} -- [id] = KeyframeSequence, [id] = "Classic" | "R15" (the rig the clip is for)
+	for rig, map in AnimationMap do
+		for slot, fileName in map do
+			local id = fileName and Sync.IdFromFile(fileName)
+			if id then
+				local ok, _, source, ks = pcall(Assets.ResolveAnimation, slot, fileName)
+				if ok and ks and source == "KeyframePlayer" then
+					idMap[id], idRig[id] = ks, rig
+				end
 			end
 		end
 	end
@@ -3915,6 +3983,7 @@ function Sync.Init(appMaid)
 			local ok, _, source, ks = pcall(Assets.ResolveAnimation, "Emotes/" .. e.Name, e.File)
 			if ok and ks and source == "KeyframePlayer" then
 				idMap[id] = ks
+				idRig[id] = "Classic" -- the emote clips are R6
 				emoteById[id] = e
 			end
 		end
@@ -3956,9 +4025,10 @@ function Sync.Init(appMaid)
 			drop(player)
 			r = nil
 		end
-		if not (animator and hum.RigType == Enum.HumanoidRigType.R6) then
+		if not animator then
 			return
 		end
+		local rig = hum.RigType == Enum.HumanoidRigType.R15 and "R15" or "Classic"
 		local seen = {}
 		local ok, tracks = pcall(animator.GetPlayingAnimationTracks, animator)
 		if not ok then
@@ -3967,7 +4037,7 @@ function Sync.Init(appMaid)
 		for _, at in tracks do
 			local anim = at.Animation
 			local id = anim and string.match(anim.AnimationId, "(%d+)$")
-			if id and idMap[id] and at.WeightTarget > 0 then
+			if id and idMap[id] and idRig[id] == rig and at.WeightTarget > 0 then
 				seen[id] = at
 			end
 		end
@@ -4197,20 +4267,21 @@ end
 
 function Animator:LoadTracks(maid)
 	local ids = EVADE.AnimationIds[self.RigType] or EVADE.AnimationIds.R15
+	local map = AnimationMap[self.RigType] or AnimationMap.Classic
 	local slots = {}
-	for slot in AnimationMap do
+	for slot in map do
 		table.insert(slots, slot)
 	end
 	for slot in ids do
-		if AnimationMap[slot] == nil then
+		if map[slot] == nil then
 			table.insert(slots, slot)
 		end
 	end
 	table.sort(slots)
 	for _, slot in slots do
-		local fileName = AnimationMap[slot]
+		local fileName = map[slot]
 		if fileName == nil then
-			Log.warnOnce("anim-unmapped:" .. slot, "Animator", ("Evade slot %s is unmapped in AnimationMap (skipped)"):format(slot))
+			Log.warnOnce("anim-unmapped:" .. slot, "Animator", ("Evade slot %s is unmapped in AnimationMap.%s (skipped)"):format(slot, self.RigType))
 		elseif fileName ~= false then
 			local track = self:LoadTrack(slot, fileName, maid)
 			if track then
@@ -6366,6 +6437,10 @@ local function bindInput()
 		if not (c and c.Emote) or not CONFIG.Emotes.Enabled then
 			return
 		end
+		if c.Animator.RigType ~= "Classic" then
+			Log.warnOnce("emote-r15", "Emote", "emotes are R6 clips; they are off on R15 characters")
+			return
+		end
 		if c.Emote:IsPlaying() then
 			c.Emote:Stop()
 			UI.ToggleEmoteWheel(false)
@@ -6486,6 +6561,8 @@ local function main()
 		SetSetting = function(kind, value) -- same as the settings menu, e.g. SetSetting("HUD", false)
 			setSetting(kind, value)
 		end,
+		-- debugging / testing: play clips on any rig, e.g. KeyframePlayer.new(model, Maid.new()):NewTrack(ks)
+		Internals = { KeyframePlayer = KeyframePlayer, Maid = Maid, Assets = Assets, AnimationMap = AnimationMap },
 		Current = function() -- debug/testing: the live Character (Camera, Movement, Registry, ...)
 			return App.Current
 		end,
