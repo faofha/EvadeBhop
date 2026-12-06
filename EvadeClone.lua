@@ -3697,20 +3697,75 @@ local function about(pivot, t)
 	return CFrame.new(pivot) * t * CFrame.new(-pivot)
 end
 
+-- Character joints: classic Motor6D, or AnimationConstraint (Roblox's newer avatar joints, used by some
+-- games: Part0 * Attachment0.CFrame * Transform = Part1 * Attachment1.CFrame, i.e. C0/C1 = the attachments).
+-- A constraint is wrapped so the code below can use .C0 / .C1 / .Transform like a Motor6D.
+local function jointPart1(j)
+	if j:IsA("Motor6D") then
+		return j.Part1
+	elseif j:IsA("AnimationConstraint") then
+		local a1 = j.Attachment1
+		return a1 and a1.Parent
+	end
+	return nil
+end
+local function jointProxy(j)
+	if j:IsA("Motor6D") then
+		return j
+	end
+	return setmetatable({ Instance = j }, {
+		__index = function(_, k)
+			if k == "C0" then
+				return j.Attachment0.CFrame
+			elseif k == "C1" then
+				return j.Attachment1.CFrame
+			end
+			return j[k]
+		end,
+		__newindex = function(_, k, v)
+			j[k] = v
+		end,
+	})
+end
+-- [Part1 name] = joint, for every Motor6D / AnimationConstraint in the character.
+local function collectJoints(character)
+	local joints = {}
+	for _, d in character:GetDescendants() do
+		if d:IsA("Motor6D") or d:IsA("AnimationConstraint") then
+			local p1 = jointPart1(d)
+			if p1 and p1:IsA("BasePart") then
+				joints[p1.Name] = jointProxy(d)
+			end
+		end
+	end
+	return joints
+end
+
 function KeyframePlayer:SetupR6Retarget(character)
 	local hrp, torso = character:FindFirstChild("HumanoidRootPart"), character:FindFirstChild("Torso")
 	if not (hrp and torso) then
 		return
 	end
-	local function motor(parent, name)
-		local m = parent:WaitForChild(name, 3) -- joints can arrive a moment after the character
-		return (m and m:IsA("Motor6D")) and m or nil
-	end
-	local rig = {}
-	for key, spec in { RootJoint = { hrp, "RootJoint" }, Neck = { torso, "Neck" }, ["Left Arm"] = { torso, "Left Shoulder" }, ["Right Arm"] = { torso, "Right Shoulder" }, ["Left Leg"] = { torso, "Left Hip" }, ["Right Leg"] = { torso, "Right Hip" } } do
-		rig[key] = motor(spec[1], spec[2])
+	-- joints can arrive a moment after the character
+	local want = { RootJoint = "Torso", Neck = "Head", ["Left Arm"] = "Left Arm", ["Right Arm"] = "Right Arm", ["Left Leg"] = "Left Leg", ["Right Leg"] = "Right Leg" }
+	local rig, t0 = {}, os.clock()
+	repeat
+		local missing = nil
+		for key, part in want do
+			rig[key] = self.Motors[part]
+			if not rig[key] then
+				missing = part
+			end
+		end
+		if not missing then
+			break
+		end
+		task.wait(0.1)
+		self.Motors = collectJoints(character)
+	until os.clock() - t0 > 3
+	for key, part in want do
 		if not rig[key] then
-			Log.warnOnce("kp-r6", "Animator", ("R6 joint %s missing; animations play without Evade-rig retargeting"):format(spec[2]))
+			Log.warnOnce("kp-r6", "Animator", ("R6 joint for %s missing; animations play without Evade-rig retargeting"):format(part))
 			return
 		end
 	end
@@ -3731,12 +3786,18 @@ function KeyframePlayer:SetupR6Retarget(character)
 end
 
 function KeyframePlayer.new(character, maid)
-	local self = setmetatable({ Active = {}, Motors = {}, Character = character }, KeyframePlayer)
-	for _, m in character:GetDescendants() do
-		if m:IsA("Motor6D") and m.Part1 then
-			self.Motors[m.Part1.Name] = m
+	local self = setmetatable({ Active = {}, Motors = collectJoints(character), Character = character }, KeyframePlayer)
+	-- R15 joints can also arrive after the character: pick them up when they do
+	maid:Give(character.DescendantAdded:Connect(function(d)
+		if d:IsA("Motor6D") or d:IsA("AnimationConstraint") then
+			task.defer(function()
+				local p1 = jointPart1(d)
+				if p1 and p1:IsA("BasePart") and not self.Motors[p1.Name] then
+					self.Motors[p1.Name] = jointProxy(d)
+				end
+			end)
 		end
-	end
+	end))
 	self:SetupR6Retarget(character)
 	maid:Give(RunService.Stepped:Connect(function(_, dt)
 		self:Step(dt)
