@@ -2661,7 +2661,7 @@ end
 -- SECTION 11 : CAMERA  (CameraService FOV + ViewmodelDeviation Camera/Grounded springs + camera type)
 --==============================================================================
 -- State shared between the camera and the settings panel (UI is declared later in the file).
-local Shared = { SettingsOpen = false, EmoteWheelOpen = false, TouchDelta = Vector2.zero }
+local Shared = { SettingsOpen = false, EmoteWheelOpen = false, TouchDelta = Vector2.zero, MouseMoved = Vector2.zero }
 -- A menu that needs the mouse (settings panel or emote wheel) is open.
 local function menuOpen()
 	return Shared.SettingsOpen or Shared.EmoteWheelOpen
@@ -2741,6 +2741,18 @@ function CameraFX:Init(maid)
 				return
 			elseif pauseScripts(s, maid) > 0 then
 				Log.info("Camera", ("paused the game's camera script %s while the Evade character is active"):format(name))
+				-- Such scripts often lean the torso by rewriting RootJoint.C0 every frame (PHIGHTING tilts it
+				-- toward the aim).  Paused mid-lean, the torso would stay tilted, so put the joint back to the
+				-- stock R6 rest (C0 == C1).  Animator:Init runs after this and takes this as the rest pose.
+				local rj = self.Ctx.Root:FindFirstChild("RootJoint")
+				if hum.RigType == Enum.HumanoidRigType.R6 and rj and rj:IsA("Motor6D") then
+					rj.C0 = rj.C1
+				end
+				-- such games unbind Roblox's camera, so first person is script-driven from the first frame
+				-- (instead of after UpdateType's 0.5 s frozen-camera check)
+				self.ScriptedFirstPerson = true
+				local _, yaw = self.Ctx.Root.CFrame:ToOrientation()
+				self.Pitch, self.Yaw = 0, yaw
 			end
 		end
 	end
@@ -3037,6 +3049,8 @@ function CameraFX:UpdateThirdPerson(dt)
 	if cam.CameraType ~= Enum.CameraType.Scriptable then
 		cam.CameraType = Enum.CameraType.Scriptable
 	end
+	local moved = Shared.MouseMoved
+	Shared.MouseMoved = Vector2.zero
 	if not menuOpen() then
 		local d = Vector2.zero
 		if not touchOnly() then -- on touch devices mouse delta also carries the joystick drag
@@ -3045,6 +3059,9 @@ function CameraFX:UpdateThirdPerson(dt)
 				local rmb = UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
 				UserInputService.MouseBehavior = rmb and Enum.MouseBehavior.LockCurrentPosition or Enum.MouseBehavior.Default
 				d = rmb and UserInputService:GetMouseDelta() or Vector2.zero
+				if rmb and d.Magnitude == 0 then
+					d = moved -- some games leave GetMouseDelta at 0 here; raw movement events still arrive
+				end
 			else
 				UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
 				d = UserInputService:GetMouseDelta()
@@ -6541,14 +6558,17 @@ local function bindInput()
 			task.spawn(c.Movement.JumpReact, c.Movement)
 		end
 	end))
-	-- MEASURED KeybindService.IgnoreProcessed: these gamepad keys act even when the game already used the
-	-- input; every other bind is ignored while typing (chat, a TextBox) or when a GUI took the input.
-	local IGNORE_PROCESSED = { Enum.KeyCode.DPadUp, Enum.KeyCode.DPadDown, Enum.KeyCode.DPadLeft, Enum.KeyCode.DPadRight, Enum.KeyCode.ButtonR3, Enum.KeyCode.ButtonSelect }
+	-- Binds are ignored while typing (chat or any TextBox has focus).  "gameProcessed" alone is not used: games
+	-- that bind the same keys through ContextActionService (PHIGHTING: G, C, P, LeftShift...) mark every press
+	-- of those keys processed, which would switch the Evade binds off there.
 	local function allowed(input, processed)
 		if UI.CapturingKey then
 			return false -- the KEYBINDS tab is waiting for a new key
 		end
-		return not processed or table.find(IGNORE_PROCESSED, input.KeyCode) ~= nil
+		if UserInputService:GetFocusedTextBox() then
+			return false
+		end
+		return not processed or input.UserInputType == Enum.UserInputType.Keyboard or input.UserInputType == Enum.UserInputType.Gamepad1
 	end
 	App.Maid:Give(UserInputService.InputBegan:Connect(function(input, processed)
 		if not allowed(input, processed) then
@@ -6638,6 +6658,9 @@ local function bindInput()
 		cameraTouches[input] = nil
 	end))
 	App.Maid:Give(UserInputService.InputChanged:Connect(function(input, processed)
+		if input.UserInputType == Enum.UserInputType.MouseMovement and UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
+			Shared.MouseMoved += Vector2.new(input.Delta.X, input.Delta.Y)
+		end
 		if input.UserInputType == Enum.UserInputType.Touch and cameraTouches[input] and not menuOpen() then
 			Shared.TouchDelta += Vector2.new(input.Delta.X, input.Delta.Y)
 		end
