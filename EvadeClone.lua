@@ -247,6 +247,15 @@ local CONFIG = {
 		EvadeCharacter = true, -- Evade movement (bhop), camera, animations and emotes; off = normal Roblox character
 		HUD = true, -- speed meter, health bar and mobile buttons (the mobile MENU button always stays)
 		OthersAnimations = true, -- play other script users' synced animations and emotes on their characters
+		OverrideGameCamera = false, -- games with their own camera script (CONFIG.Compat): use the Evade camera anyway
+	},
+
+	-- Game compatibility.  A script inside the character with one of these names runs that game's own camera
+	-- (e.g. PHIGHTING's "CameraScript" Actor, which also places its 3D HUD and handles aiming).  There the
+	-- Evade camera steps aside and the game keeps its camera; movement, bhop and animations stay Evade.
+	-- Features.OverrideGameCamera pauses that script instead (restored on Evade Movement off / unload / respawn).
+	Compat = {
+		CharacterCameraScripts = { "CameraScript" },
 	},
 
 	-- Animation sync between script users.  Joint transforms never replicate, but AnimationTracks played
@@ -2672,6 +2681,27 @@ local function touchOnly()
 	return UserInputService.TouchEnabled and not (UserInputService.KeyboardEnabled and UserInputService.MouseEnabled)
 end
 
+-- Pauses every client script in `root` (a script, or an Actor/Folder holding scripts); the maid restores them.
+local function pauseScripts(root, maid)
+	local list = {}
+	for _, d in { root, table.unpack(root:GetDescendants()) } do
+		if d:IsA("LocalScript") or (d:IsA("Script") and d.RunContext == Enum.RunContext.Client) then
+			table.insert(list, d)
+		end
+	end
+	for _, s in list do
+		if s.Enabled then
+			s.Enabled = false
+			maid:Give(function()
+				if s.Parent then
+					s.Enabled = true
+				end
+			end)
+		end
+	end
+	return #list
+end
+
 local CameraFX = {}
 CameraFX.__index = CameraFX
 
@@ -2699,6 +2729,21 @@ end
 function CameraFX:Init(maid)
 	local cam = workspace.CurrentCamera
 	local hum = self.Ctx.Humanoid
+	-- A game camera script in the character (CONFIG.Compat) runs that game's camera and often more (PHIGHTING:
+	-- its 3D HUD, aiming, sensitivity).  By default the Evade camera steps aside there ("passive": movement,
+	-- bhop and animations stay Evade); the "Override Game Camera" setting pauses that script instead.
+	for _, name in CONFIG.Compat.CharacterCameraScripts do
+		local s = self.Ctx.Character:FindFirstChild(name)
+		if s then
+			if not CONFIG.Features.OverrideGameCamera then
+				self.Passive = true
+				Log.info("Camera", ("this game runs its own camera (%s); keeping it (setting: Override Game Camera)"):format(name))
+				return
+			elseif pauseScripts(s, maid) > 0 then
+				Log.info("Camera", ("paused the game's camera script %s while the Evade character is active"):format(name))
+			end
+		end
+	end
 	self.Saved = {
 		FieldOfView = cam.FieldOfView,
 		CameraMode = LocalPlayer.CameraMode,
@@ -2769,7 +2814,7 @@ function CameraFX:ApplyCameraType(instant)
 end
 
 function CameraFX:ToggleThirdPerson()
-	if self.Emoting then
+	if self.Emoting or self.Passive then
 		return -- the Emote camera type is fixed while emoting
 	end
 	self.ThirdPerson = not self.ThirdPerson
@@ -2779,6 +2824,9 @@ end
 -- MEASURED Camera/Types "Emote": third person, zoom 12, no shift-lock offset, RootOffset 0.2, pitch
 -- MaxY 50 / MinY -80 degrees, tween 0.25 s.  First-person players go back to first person afterwards.
 function CameraFX:SetEmoting(on)
+	if self.Passive then
+		return
+	end
 	if self.Emoting == on then
 		return
 	end
@@ -2801,6 +2849,9 @@ end
 -- toggles if the direction matches: scroll out (Z < 0) in first person -> third person at the fixed
 -- 6 studs, scroll in (Z > 0) in third person -> first person.
 function CameraFX:OnWheel(z)
+	if self.Passive then
+		return
+	end
 	if not CONFIG.Camera.POVScroll then -- MEASURED: TestThirdPerson checks Settings.Get("POVScroll")
 		return
 	end
@@ -2978,6 +3029,9 @@ end
 -- Third person: shift-lock style camera (Evade ShiftLockOffset (2, 0.5, 0)), mouse turns it directly.
 -- Runs before the frame reads LookCFrame, so movement uses this frame's camera direction.
 function CameraFX:UpdateThirdPerson(dt)
+	if self.Passive then
+		return
+	end
 	local cam = workspace.CurrentCamera
 	local c = CONFIG.Camera
 	if cam.CameraType ~= Enum.CameraType.Scriptable then
@@ -3020,6 +3074,15 @@ function CameraFX:UpdateThirdPerson(dt)
 		else
 			self.Pitch = clamp(self.Pitch, -c.MaxPitch, c.MaxPitch)
 		end
+	end
+	if not self.ThirdPerson then
+		-- Scripted first person (see UpdateType): the game stopped Roblox's camera, so the camera is
+		-- placed at the eye here, where Roblox's first-person camera would put it.
+		local root = self.Ctx.Root
+		local eye = root.Position + Vector3.new(0, 1.5, 0) + (root.CFrame - root.Position) * self.Ctx.Humanoid.CameraOffset
+		cam.CFrame = CFrame.new(eye) * CFrame.fromOrientation(self.Pitch, self.Yaw, 0)
+		self.LastCameraPos = nil
+		return
 	end
 	local zoomGoal = self.Emoting and 12 or self.Zoom
 	self.ZoomCurrent = lerp(self.ZoomCurrent, zoomGoal, math.min(dt * c.ZoomRate, 1))
@@ -3071,8 +3134,28 @@ end
 -- i.e. 3.71 studs above the floor standing.  Roblox's camera here starts from this rig's HRP, so the
 -- hull delta goes into Humanoid.CameraOffset.  Third person applies its own offsets in UpdateThirdPerson.
 function CameraFX:UpdateType()
+	if self.Passive then
+		return -- the game runs its own camera (see CameraFX:Init)
+	end
 	local ctx = self.Ctx
 	ctx.Humanoid.CameraOffset = self.ThirdPerson and Vector3.zero or (CONFIG.Camera.CameraOffset + Vector3.new(0, self:HullEyeDelta(), 0))
+	-- Some games unbind Roblox's camera and run their own (e.g. PHIGHTING).  With that script paused
+	-- (CONFIG.Compat) the camera would stay frozen, so when Roblox's first-person camera hasn't followed
+	-- the character for half a second, first person is driven by UpdateThirdPerson instead.
+	if not self.ThirdPerson and not self.ScriptedFirstPerson then
+		local eye = ctx.Root.Position + Vector3.new(0, 1.5, 0)
+		if (workspace.CurrentCamera.CFrame.Position - eye).Magnitude > 6 then
+			self.FrozenSince = self.FrozenSince or os.clock()
+			if os.clock() - self.FrozenSince > 0.5 then
+				self.ScriptedFirstPerson = true
+				local _, yaw = ctx.Root.CFrame:ToOrientation()
+				self.Pitch, self.Yaw = 0, yaw
+				Log.info("Camera", "Roblox's camera isn't following the character here; the script drives first person")
+			end
+		else
+			self.FrozenSince = nil
+		end
+	end
 	-- Both camera types keep the mouse locked (Evade: first person and shift-lock third person).
 	-- Roblox's camera caches the mode it last set and won't reapply it after anything else changes it,
 	-- so the lock is enforced here every frame; the settings panel frees it while open.
@@ -3177,6 +3260,10 @@ end
 
 -- ToolProfile/ViewmodelVisuals.Update -> SetCameraOffset("Viewmodel") ; Reset() when hidden (3rd person).
 function CameraFX:Update(dt)
+	if self.Passive then
+		self.Offset = CFrame.identity
+		return
+	end
 	self.ScrollAmt = math.max((self.ScrollAmt or 0) - dt * CONFIG.Camera.ScrollDecayRate, 0)
 	self:WriteFOV()
 	if not self.ThirdPerson then
@@ -4207,6 +4294,10 @@ function Animator:SuppressDefault(maid)
 			end
 		end)
 		self.AnimateScript = animate
+	elseif animate then
+		-- some games keep the animate script inside an Actor or Folder (e.g. PHIGHTING): pause all of it
+		pauseScripts(animate, maid)
+		self.AnimateScript = animate
 	end
 	for _, track in self.AnimatorInstance:GetPlayingAnimationTracks() do
 		if not self.OwnedTracks[track] then
@@ -5146,6 +5237,7 @@ local SETTING_ROWS = {
 	{ Type = "EvadeCharacter", Name = "Evade Movement", Icon = "rbxassetid://11660911888", Desc = "Evade movement, camera, animations and emotes", Kind = "boolean" },
 	{ Type = "HUD", Name = "HUD", Icon = "rbxassetid://14333878755", Desc = "Speed meter, health bar and mobile buttons", Kind = "boolean" },
 	{ Type = "OthersAnimations", Name = "Others' Animations", Icon = "rbxassetid://8677931999", Desc = "See the animations of other players using this script", Kind = "boolean" },
+	{ Type = "OverrideGameCamera", Name = "Override Game Camera", Icon = "rbxassetid://14333878755", Desc = "Use the Evade camera in games with their own camera (may hide their HUD)", Kind = "boolean" },
 }
 local GAME_TAB_ICON = "rbxassetid://302250236" -- MEASURED Views/Settings "Game" header icon
 local KEYBINDS_TAB_ICON = "rbxassetid://8677931999"
@@ -5185,6 +5277,7 @@ local SETTING_BINDINGS = {
 	EvadeCharacter = { "Features", "EvadeCharacter" },
 	HUD = { "Features", "HUD" },
 	OthersAnimations = { "Features", "OthersAnimations" },
+	OverrideGameCamera = { "Features", "OverrideGameCamera" },
 }
 -- UI.OnSettingChanged(kind, value) is set by main() for settings that need to act immediately.
 
@@ -6057,7 +6150,7 @@ function Character:Update(dt)
 	end
 	local R = self.Registry
 	local cam = workspace.CurrentCamera
-	if self.Camera.ThirdPerson then
+	if self.Camera.ThirdPerson or self.Camera.ScriptedFirstPerson then
 		self.Camera:UpdateThirdPerson(dt)
 	end
 	R:Set("Health", self.HealthOverride or self.Humanoid.Health)
@@ -6075,6 +6168,9 @@ function Character:Update(dt)
 	Remotes.Flush()
 	self.Camera:Update(dt)
 
+	if self.Camera.Passive then
+		return
+	end
 	-- Apply camera deviation (SetCameraOffset("Viewmodel")) on top of the default camera's result.
 	local base = cam.CFrame
 	local final = base * self.Camera.Offset
@@ -6652,6 +6748,9 @@ local function main()
 		end
 		if kind == "EvadeCharacter" or kind == "HUD" then
 			UI.RefreshVisibility()
+		end
+		if kind == "OverrideGameCamera" and CONFIG.Mode == "CLONE" and CONFIG.Features.EvadeCharacter and LocalPlayer.Character then
+			task.spawn(setupCharacter, LocalPlayer.Character) -- rebuild so the camera picks the new mode
 		end
 	end
 
